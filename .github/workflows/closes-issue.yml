@@ -17,7 +17,7 @@ permissions:
 jobs:
   validate-closes-issue:
     # Bot PRs close no issue. A skipped job counts as passing.
-    if: ${{ !startsWith(github.head_ref, 'release-please--') && !startsWith(github.head_ref, 'openapi-sync--') }}
+    if: ${{ !startsWith(github.head_ref, 'release-please--') && !startsWith(github.head_ref, 'openapi-sync--') && !startsWith(github.head_ref, 'proto-sync--') }}
     runs-on: ubuntu-latest
     steps:
       - name: PR Closes Issue Validation
