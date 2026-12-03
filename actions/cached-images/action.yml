@@ -17,7 +17,8 @@ description: >-
 # The cache is the calling repo's own, so a new digest still crosses the
 # internet once per repo. A pull request reads its own entries and the default
 # branch's, so the default branch's runs fill the cache that every PR then
-# reads.
+# reads. A scheduled job on the default branch fills it with `lookup-only`,
+# which checks for the entry and pulls only when it's missing.
 
 inputs:
   images:
@@ -29,6 +30,12 @@ inputs:
     description: The cache key's prefix, so a caller can keep two sets apart.
     required: false
     default: cached-images
+  lookup-only:
+    description: >-
+      "true" to only make sure the cache holds the set: a hit loads nothing,
+      and a miss pulls and saves it.
+    required: false
+    default: "false"
 
 outputs:
   cache-hit:
@@ -38,28 +45,6 @@ outputs:
 runs:
   using: composite
   steps:
-    # With Docker's default store, `docker load` keeps an image's tags but not
-    # the digest it was pulled by, so a reference pinned by digest would pull
-    # again. The containerd image store keeps the digest.
-    - name: Switch Docker to the containerd image store
-      shell: bash
-      run: |
-        set -euo pipefail
-        uses_containerd() { docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; }
-        if uses_containerd; then
-          exit 0
-        fi
-        [[ $RUNNER_OS == Linux ]] || { echo "::error::cached-images runs only on Linux runners"; exit 1; }
-        config=/etc/docker/daemon.json
-        current='{}'
-        if sudo test -s "$config"; then
-          current="$(sudo cat "$config")"
-        fi
-        jq '.features["containerd-snapshotter"] = true' <<<"$current" | sudo tee "$config" >/dev/null
-        sudo systemctl restart docker
-        timeout 60 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
-        uses_containerd || { echo "::error::Docker didn't come back on the containerd image store"; exit 1; }
-
     - name: Resolve the images' digests
       id: resolve
       shell: bash
@@ -92,8 +77,33 @@ runs:
       with:
         path: ${{ steps.resolve.outputs.tar }}
         key: ${{ steps.resolve.outputs.key }}
+        lookup-only: ${{ inputs.lookup-only }}
+
+    # With Docker's default store, `docker load` keeps an image's tags but not
+    # the digest it was pulled by, so a reference pinned by digest would pull
+    # again. The containerd image store keeps the digest.
+    - name: Switch Docker to the containerd image store
+      if: inputs.lookup-only != 'true' || steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        uses_containerd() { docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; }
+        if uses_containerd; then
+          exit 0
+        fi
+        [[ $RUNNER_OS == Linux ]] || { echo "::error::cached-images runs only on Linux runners"; exit 1; }
+        config=/etc/docker/daemon.json
+        current='{}'
+        if sudo test -s "$config"; then
+          current="$(sudo cat "$config")"
+        fi
+        jq '.features["containerd-snapshotter"] = true' <<<"$current" | sudo tee "$config" >/dev/null
+        sudo systemctl restart docker
+        timeout 60 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
+        uses_containerd || { echo "::error::Docker didn't come back on the containerd image store"; exit 1; }
 
     - name: Load or pull the images
+      if: inputs.lookup-only != 'true' || steps.restore.outputs.cache-hit != 'true'
       shell: bash
       env:
         HIT: ${{ steps.restore.outputs.cache-hit }}

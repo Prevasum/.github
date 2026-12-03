@@ -92,8 +92,40 @@ jobs:
       - name: Run a loaded image with pulls refused
         run: docker run --rm --pull never alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab true
 
+  # A scheduled filler's run on a full cache: it must find the entry without
+  # restarting Docker or loading anything.
+  cached-images-lookup:
+    needs: cached-images-fill
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: images
+        uses: ./actions/cached-images
+        with:
+          key-prefix: cached-images-test-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          images: |
+            busybox:1.37.0
+            alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+            alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+      - name: Expect a hit with nothing loaded
+        env:
+          HIT: ${{ steps.images.outputs.cache-hit }}
+        run: |
+          [ "$HIT" = true ] || { echo "::error::cache-hit is $HIT after the fill job saved the set"; exit 1; }
+          if docker image inspect busybox:1.37.0 >/dev/null 2>&1; then
+            echo "::error::a lookup-only hit loaded the images"
+            exit 1
+          fi
+          if docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; then
+            echo "::error::a lookup-only hit switched Docker's image store"
+            exit 1
+          fi
+
   ci-ok:
-    needs: [changes, actionlint, deliver-reproducible, cached-images-fill, cached-images-hit]
+    needs: [changes, actionlint, deliver-reproducible, cached-images-fill, cached-images-hit, cached-images-lookup]
     if: always()
     runs-on: ubuntu-latest
     steps:
