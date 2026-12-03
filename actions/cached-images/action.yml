@@ -1,0 +1,147 @@
+name: Cached images
+description: >-
+  Loads container images from the Actions cache, keyed by their digests,
+  and pulls them only on a miss.
+
+# A job that runs containers on a GitHub-hosted runner would otherwise pull
+# every image from its registry in every job and every shard. Call it after
+# signing Docker in to the registries and before any other Docker image work
+# in the job, since it restarts Docker:
+#
+#   - uses: Prevasum/.github/actions/cached-images@main
+#     with:
+#       images: |
+#         registry.example/team/service:prod
+#         registry.example/team/other:1.2.0@sha256:...
+#
+# The cache is the calling repo's own, so a new digest still crosses the
+# internet once per repo. A pull request reads its own entries and the default
+# branch's, so the default branch's runs fill the cache that every PR then
+# reads.
+
+inputs:
+  images:
+    description: >-
+      Image references, one per line, each with a tag, a digest, or both,
+      named as the job will run them.
+    required: true
+  key-prefix:
+    description: The cache key's prefix, so a caller can keep two sets apart.
+    required: false
+    default: cached-images
+
+outputs:
+  cache-hit:
+    description: '"true" when the images came from the cache, "false" when they were pulled.'
+    value: ${{ steps.restore.outputs.cache-hit == 'true' }}
+
+runs:
+  using: composite
+  steps:
+    # With Docker's default store, `docker load` keeps an image's tags but not
+    # the digest it was pulled by, so a reference pinned by digest would pull
+    # again. The containerd image store keeps the digest.
+    - name: Switch Docker to the containerd image store
+      shell: bash
+      run: |
+        set -euo pipefail
+        uses_containerd() { docker info --format '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter; }
+        if uses_containerd; then
+          exit 0
+        fi
+        [[ $RUNNER_OS == Linux ]] || { echo "::error::cached-images runs only on Linux runners"; exit 1; }
+        config=/etc/docker/daemon.json
+        current='{}'
+        if sudo test -s "$config"; then
+          current="$(sudo cat "$config")"
+        fi
+        jq '.features["containerd-snapshotter"] = true' <<<"$current" | sudo tee "$config" >/dev/null
+        sudo systemctl restart docker
+        timeout 60 bash -c 'until docker info >/dev/null 2>&1; do sleep 1; done'
+        uses_containerd || { echo "::error::Docker didn't come back on the containerd image store"; exit 1; }
+
+    - name: Resolve the images' digests
+      id: resolve
+      shell: bash
+      env:
+        IMAGES: ${{ inputs.images }}
+        KEY_PREFIX: ${{ inputs.key-prefix }}
+      run: |
+        set -euo pipefail
+        list="$RUNNER_TEMP/cached-images.tsv"
+        : >"$list"
+        while read -r ref; do
+          [[ -n $ref ]] || continue
+          if [[ $ref == *@sha256:* ]]; then
+            digest="${ref##*@}"
+          else
+            digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -er .digest)" ||
+              { echo "::error::Can't resolve $ref to a digest. Is Docker signed in to its registry?"; exit 1; }
+          fi
+          printf '%s\t%s\n' "$ref" "$digest" >>"$list"
+        done <<<"$IMAGES"
+        [[ -s $list ]] || { echo "::error::No images named"; exit 1; }
+        sort -u -o "$list" "$list"
+        echo "key=$KEY_PREFIX-$RUNNER_OS-$RUNNER_ARCH-$(sha256sum "$list" | cut -c1-64)" >>"$GITHUB_OUTPUT"
+        echo "list=$list" >>"$GITHUB_OUTPUT"
+        echo "tar=$RUNNER_TEMP/cached-images.tar" >>"$GITHUB_OUTPUT"
+
+    - name: Restore the images
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.resolve.outputs.tar }}
+        key: ${{ steps.resolve.outputs.key }}
+
+    - name: Load or pull the images
+      shell: bash
+      env:
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+        LIST: ${{ steps.resolve.outputs.list }}
+        TAR: ${{ steps.resolve.outputs.tar }}
+      run: |
+        set -euo pipefail
+        if [[ $HIT == true ]]; then
+          docker load --quiet --input "$TAR"
+        else
+          tagged=()
+          while IFS=$'\t' read -r ref digest; do
+            repo="${ref%@*}"
+            last="${repo##*/}"
+            tag="cached-${digest#sha256:}"
+            tag="${tag:0:19}"
+            if [[ $last == *:* ]]; then
+              tag="${repo##*:}"
+              repo="${repo%:*}"
+            fi
+            # Pulled by the digest the key was made from, so a tag that moves
+            # meanwhile can't put other bytes under this key.
+            docker pull --quiet "$repo@$digest" >/dev/null
+            # An image saved under a digest alone loads with no name, and
+            # Docker finds a digest reference only through a named image, so
+            # each one is saved under a tag: its own, or one made from the
+            # digest.
+            docker tag "$repo@$digest" "$repo:$tag"
+            tagged+=("$repo:$tag")
+          done <"$LIST"
+          docker save --output "$TAR" "${tagged[@]}"
+        fi
+        # A reference that doesn't resolve now would make the job pull it
+        # silently, which is the cost this action exists to avoid.
+        while IFS=$'\t' read -r ref _; do
+          docker image inspect "$ref" >/dev/null 2>&1 ||
+            { echo "::error::$ref isn't in Docker after the cache's load"; exit 1; }
+        done <"$LIST"
+
+    - name: Save the images
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.resolve.outputs.tar }}
+        key: ${{ steps.resolve.outputs.key }}
+
+    - name: Remove the archive
+      shell: bash
+      env:
+        TAR: ${{ steps.resolve.outputs.tar }}
+      run: rm -f "$TAR"

@@ -44,8 +44,56 @@ jobs:
           persist-credentials: false
       - run: .github/scripts/deliver-reproducible.sh
 
+  # One run's key, so the hit job can only find what the fill job saved.
+  # Index digests, as public images have, since saving one is the case the
+  # containerd store must get right.
+  cached-images-fill:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: images
+        uses: ./actions/cached-images
+        with:
+          key-prefix: cached-images-test-${{ github.run_id }}-${{ github.run_attempt }}
+          images: |
+            busybox:1.37.0
+            alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+            alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+      - name: Expect a miss
+        env:
+          HIT: ${{ steps.images.outputs.cache-hit }}
+        run: '[ "$HIT" = false ] || { echo "::error::cache-hit is $HIT on an empty cache"; exit 1; }'
+
+  # A fresh runner, so every image the action reports present came from the
+  # cache.
+  cached-images-hit:
+    needs: cached-images-fill
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: images
+        uses: ./actions/cached-images
+        with:
+          key-prefix: cached-images-test-${{ github.run_id }}-${{ github.run_attempt }}
+          images: |
+            busybox:1.37.0
+            alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+            alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+      - name: Expect a hit
+        env:
+          HIT: ${{ steps.images.outputs.cache-hit }}
+        run: '[ "$HIT" = true ] || { echo "::error::cache-hit is $HIT after the fill job saved the set"; exit 1; }'
+      - name: Run a loaded image with pulls refused
+        run: docker run --rm --pull never alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab true
+
   ci-ok:
-    needs: [changes, actionlint, deliver-reproducible]
+    needs: [changes, actionlint, deliver-reproducible, cached-images-fill, cached-images-hit]
     if: always()
     runs-on: ubuntu-latest
     steps:
